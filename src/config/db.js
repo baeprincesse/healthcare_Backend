@@ -13,3 +13,4 @@ export const sequelize = new Sequelize("healthcare", "root", "", {
   }
 };
 
+export default sequelize;

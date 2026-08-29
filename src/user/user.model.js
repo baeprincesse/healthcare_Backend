@@ -1,31 +1,63 @@
 import { DataTypes } from "sequelize";
 import { sequelize } from "../config/db.js";
 
-const User = sequelize.define("User", {
-  id: {
-    type: DataTypes.INTEGER,
-    autoIncrement: true,
-    primaryKey: true,
-  },
-  name: {
-    type: DataTypes.STRING,
-    allowNull: false,
-  },
-  email: {
-    type: DataTypes.STRING,
-    allowNull: false,
-  },
-  phone: {
-    type: DataTypes.STRING,
-    allowNull: false,
-  },
-    password: {
-        type: DataTypes.STRING,
-        allowNull: false,
+const User = sequelize.define(
+  "User",
+  {
+    id: {
+      type: DataTypes.INTEGER,
+      autoIncrement: true,
+      primaryKey: true,
     },
-    confirm: {
-        type: DataTypes.STRING,
-        allowNull: false,
-    }
-});
+
+    name: {
+      type: DataTypes.STRING,
+      allowNull: false,
+    },
+
+    email: {
+      type: DataTypes.STRING,
+      allowNull: false,
+      unique: true,
+    },
+
+    phone: {
+      type: DataTypes.STRING,
+      allowNull: false,
+    },
+
+    password: {
+      type: DataTypes.STRING,
+      allowNull: false,
+    },
+
+    role: {
+  type: DataTypes.ENUM(
+    "patient",
+    "doctor",
+    "hospital_admin",
+    "secretary",
+    "system_admin"
+  ),
+  allowNull: false,
+  defaultValue: "patient",
+    },
+
+    specialty: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+
+    professionalRegistrationNumber: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      unique: true,
+    },
+  },
+  {
+    tableName: "users",
+    timestamps: true,
+  }
+);
+
 export default User;

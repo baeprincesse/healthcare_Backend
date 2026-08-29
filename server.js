@@ -1,0 +1,42 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { connectDB } from "./src/config/db.js";
+import { initAssociations } from "./src/config/associations.js";
+import userRoutes from "./src/route/authRoute.js";
+import AppointmentRoutes from "./src/route/AppointmentRoute.js";
+import hospitalRoutes from "./src/route/HospitalRoute.js";
+import invitationRoute from "./src/route/InvitationRoute.js";
+import availabilityRoutes from "./src/route/AvailabilityRoute.js";
+import adminHospitalRoute from "./src/route/adminHospitalRoute.js";
+import doctorRoutes from "./src/route/doctorRoute.js";
+// import hospitalRoute from "./routes/HospitalRoute.js";
+import platformAdminRoute from "./src/route/platformAdminRoute.js";
+dotenv.config()
+const app = express();
+const port = 3000;
+
+// Middleware
+app.use(
+  cors({
+    origin: "http://localhost:5173",
+  })
+);
+app.use(express.json());
+
+// Routes
+app.use("/api/users", userRoutes);
+app.use("/api/appointments", AppointmentRoutes);
+app.use("/api/hospitals", hospitalRoutes);
+app.use("/api/invitations", invitationRoute);
+app.use("/api/availability", availabilityRoutes);
+app.use("/api/admin/hospitals",adminHospitalRoute);
+app.use("/api/doctors", doctorRoutes);
+app.use( "/api/platform-admin",platformAdminRoute);
+// Start server
+app.listen(port, async () => {
+  await connectDB();
+  initAssociations();
+
+  console.log(`Server is running on port ${port}`);
+});
