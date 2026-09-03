@@ -20,16 +20,8 @@ const Availability = sequelize.define(
       allowNull: false,
     },
 
-    dayOfWeek: {
-      type: DataTypes.ENUM(
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday"
-      ),
+    date: {
+      type: DataTypes.DATEONLY,
       allowNull: false,
     },
 
@@ -40,11 +32,6 @@ const Availability = sequelize.define(
 
     endTime: {
       type: DataTypes.TIME,
-      allowNull: false,
-    },
-
-    consultationType: {
-      type: DataTypes.ENUM("on_site", "online"),
       allowNull: false,
     },
 

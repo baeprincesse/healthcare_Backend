@@ -1,136 +1,164 @@
 import Availability from "../user/AvailabilityModel.js";
+import Appointment from "../user/AppointmentModel.js";
 import HospitalMember from "../user/HospitalMemberModel.js";
 import { Op } from "sequelize";
+import {
+  getAvailableDates,
+  getAvailableSlots,
+  isSlotAvailable,
+} from "../services/slotService.js";
 
 // =====================================
-// CREATE DOCTOR AVAILABILITY
+// CREATE AVAILABILITY (doctor)
 // =====================================
 export const createAvailability = async (req, res) => {
   try {
-    const {
-      doctorId,
-      hospitalId,
-      dayOfWeek,
-      startTime,
-      endTime,
-      consultationType,
-    } = req.body;
+    const { hospitalId, date, startTime, endTime } = req.body;
+    const doctorId = req.user.id;
 
-    if (
-      !doctorId ||
-      !hospitalId ||
-      !dayOfWeek ||
-      !startTime ||
-      !endTime ||
-      !consultationType
-    ) {
+    if (!hospitalId || !date || !startTime || !endTime) {
       return res.status(400).json({
-        message: "All availability fields are required",
+        success: false,
+        message: "Hospital, date, start time and end time are required.",
       });
     }
 
-    // Check that the user is actually a doctor
-    const doctor = await HospitalMember.findOne({
-      where: {
-        userId: doctorId,
-        hospitalId,
-        role: "doctor",
-      },
-    });
-
-    if (!doctor) {
-      return res.status(404).json({
-        message: "Doctor not found in this hospital",
-      });
-    }
-
-    // Check that start time is before end time
     if (startTime >= endTime) {
       return res.status(400).json({
-        message: "Start time must be before end time",
+        success: false,
+        message: "Start time must be before end time.",
       });
     }
 
-    // Check overlapping availability
-    const existingAvailability = await Availability.findOne({
+    const membership = await HospitalMember.findOne({
+      where: { userId: doctorId, hospitalId, role: "doctor" },
+    });
+
+    if (!membership) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not associated with this hospital.",
+      });
+    }
+
+    const overlapping = await Availability.findOne({
       where: {
         doctorId,
         hospitalId,
-        dayOfWeek,
-        consultationType,
+        date,
         isAvailable: true,
-        [Op.or]: [
-          {
-            startTime: {
-              [Op.lt]: endTime,
-            },
-            endTime: {
-              [Op.gt]: startTime,
-            },
-          },
-        ],
+        startTime: { [Op.lt]: endTime },
+        endTime: { [Op.gt]: startTime },
       },
     });
 
-    if (existingAvailability) {
+    if (overlapping) {
       return res.status(409).json({
-        message:
-          "Doctor already has availability during this period",
+        success: false,
+        message: "This availability overlaps with an existing entry for this date.",
       });
     }
 
     const availability = await Availability.create({
       doctorId,
       hospitalId,
-      dayOfWeek,
+      date,
       startTime,
       endTime,
-      consultationType,
       isAvailable: true,
     });
 
     return res.status(201).json({
-      message: "Doctor availability created successfully",
-      availability,
+      success: true,
+      message: "Availability created successfully.",
+      data: availability,
     });
   } catch (error) {
     console.error("Create availability error:", error);
-
     return res.status(500).json({
-      message: "Server error while creating availability",
-      error: error.message,
+      success: false,
+      message: "Server error while creating availability.",
     });
   }
 };
 
 // =====================================
-// GET DOCTOR AVAILABILITY
+// GET DOCTOR'S OWN AVAILABILITY
 // =====================================
-export const getDoctorAvailability = async (req, res) => {
+export const getMyAvailability = async (req, res) => {
   try {
-    const { doctorId } = req.params;
+    const doctorId = req.user.id;
 
     const availability = await Availability.findAll({
-      where: {
-        doctorId,
-        isAvailable: true,
-      },
+      where: { doctorId, isAvailable: true },
       order: [
-        ["dayOfWeek", "ASC"],
+        ["date", "ASC"],
         ["startTime", "ASC"],
       ],
     });
 
     return res.status(200).json({
-      message: "Doctor availability retrieved successfully",
-      availability,
+      success: true,
+      data: availability,
     });
   } catch (error) {
-    console.error("Get availability error:", error);
-
+    console.error("Get my availability error:", error);
     return res.status(500).json({
-      message: "Server error while retrieving availability",
-      error: error.message,
+      success: false,
+      message: "Server error while retrieving availability.",
+    });
+  }
+};
+
+// =====================================
+// GET AVAILABLE DATES FOR A DOCTOR (patient view)
+// =====================================
+export const getDoctorAvailableDates = async (req, res) => {
+  try {
+    const { doctorId } = req.params;
+    const { hospitalId } = req.query;
+
+    const dates = await getAvailableDates(doctorId, hospitalId);
+
+    return res.status(200).json({
+      success: true,
+      data: dates,
+    });
+  } catch (error) {
+    console.error("Get available dates error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while retrieving available dates.",
+    });
+  }
+};
+
+// =====================================
+// GET AVAILABLE SLOTS FOR A DOCTOR ON A DATE
+// =====================================
+export const getDoctorAvailableSlots = async (req, res) => {
+  try {
+    const { doctorId } = req.params;
+    const { hospitalId, date } = req.query;
+
+    if (!date) {
+      return res.status(400).json({
+        success: false,
+        message: "Date is required.",
+      });
+    }
+
+    const slots = await getAvailableSlots(doctorId, hospitalId, date);
+
+    return res.status(200).json({
+      success: true,
+      data: slots,
+    });
+  } catch (error) {
+    console.error("Get available slots error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while retrieving available slots.",
     });
   }
 };
@@ -141,26 +169,30 @@ export const getDoctorAvailability = async (req, res) => {
 export const deleteAvailability = async (req, res) => {
   try {
     const { id } = req.params;
+    const doctorId = req.user.id;
 
-    const availability = await Availability.findByPk(id);
+    const availability = await Availability.findOne({
+      where: { id, doctorId },
+    });
 
     if (!availability) {
       return res.status(404).json({
-        message: "Availability not found",
+        success: false,
+        message: "Availability not found.",
       });
     }
 
     await availability.destroy();
 
     return res.status(200).json({
-      message: "Availability deleted successfully",
+      success: true,
+      message: "Availability deleted successfully.",
     });
   } catch (error) {
     console.error("Delete availability error:", error);
-
     return res.status(500).json({
-      message: "Server error while deleting availability",
-      error: error.message,
+      success: false,
+      message: "Server error while deleting availability.",
     });
   }
 };

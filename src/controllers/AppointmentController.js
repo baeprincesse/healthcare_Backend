@@ -1,31 +1,25 @@
+import { sequelize } from "../config/db.js";
 import Appointment from "../user/AppointmentModel.js";
 import User from "../user/user.model.js";
 import HospitalMember from "../user/HospitalMemberModel.js";
-import Availability from "../user/AvailabilityModel.js";
 import { Op } from "sequelize";
-import crypto from "crypto";
+import { generateUniqueRoomName, buildJitsiMeetingUrl } from "../services/jitsiService.js";
+import { notifyPatientConsultationStarted } from "../services/notificationService.js";
+import { isSlotAvailable } from "../services/slotService.js";
 
-const DAYS_OF_WEEK = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday",
-];
+const APPOINTMENT_DURATION_MINUTES = 30;
 
-function getDayOfWeek(dateString) {
-  const date = new Date(dateString + "T00:00:00");
-  return DAYS_OF_WEEK[date.getDay() === 0 ? 6 : date.getDay() - 1];
-}
-
-function generateJitsiRoom(appointmentId) {
-  const unique = crypto.randomBytes(4).toString("hex");
-  return `clinic-appointment-${appointmentId}-${unique}`;
+function addMinutesToTime(timeStr, minutes) {
+  const [h, m] = timeStr.split(":").map(Number);
+  const totalMin = h * 60 + m + minutes;
+  const newH = Math.floor(totalMin / 60);
+  const newM = totalMin % 60;
+  return `${String(newH).padStart(2, "0")}:${String(newM).padStart(2, "0")}`;
 }
 
 export const bookAppointment = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
   try {
     const patientId = req.user.id;
     const {
@@ -33,25 +27,28 @@ export const bookAppointment = async (req, res) => {
       hospitalId,
       appointmentDate,
       appointmentTime,
-      endTime,
       reason,
       consultationType,
     } = req.body;
 
     if (!doctorId || !appointmentDate || !appointmentTime) {
+      await transaction.rollback();
       return res.status(400).json({
         success: false,
         message: "Doctor, appointment date and appointment time are required.",
       });
     }
 
-    const normalizedType = consultationType === "online" ? "online" : "on_site";
+    const normalizedType =
+      consultationType === "ONLINE" ? "ONLINE" : "ON_SITE";
 
     const doctor = await User.findOne({
       where: { id: doctorId, role: "doctor" },
+      transaction,
     });
 
     if (!doctor) {
+      await transaction.rollback();
       return res.status(404).json({
         success: false,
         message: "Doctor not found.",
@@ -63,6 +60,7 @@ export const bookAppointment = async (req, res) => {
     if (!resolvedHospitalId) {
       const membership = await HospitalMember.findOne({
         where: { userId: doctorId, role: "doctor" },
+        transaction,
       });
       if (membership) {
         resolvedHospitalId = membership.hospitalId;
@@ -70,8 +68,10 @@ export const bookAppointment = async (req, res) => {
     } else {
       const membership = await HospitalMember.findOne({
         where: { userId: doctorId, hospitalId: resolvedHospitalId, role: "doctor" },
+        transaction,
       });
       if (!membership) {
+        await transaction.rollback();
         return res.status(400).json({
           success: false,
           message: "Doctor does not belong to the specified hospital.",
@@ -79,23 +79,21 @@ export const bookAppointment = async (req, res) => {
       }
     }
 
-    const dayOfWeek = getDayOfWeek(appointmentDate);
+    const endTime = addMinutesToTime(appointmentTime, APPOINTMENT_DURATION_MINUTES);
 
-    const availability = await Availability.findOne({
-      where: {
-        doctorId,
-        hospitalId: resolvedHospitalId,
-        dayOfWeek,
-        isAvailable: true,
-        startTime: { [Op.lte]: appointmentTime },
-        endTime: { [Op.gte]: endTime || appointmentTime },
-      },
-    });
+    const slotFree = await isSlotAvailable(
+      doctorId,
+      resolvedHospitalId,
+      appointmentDate,
+      appointmentTime,
+      endTime
+    );
 
-    if (!availability) {
-      return res.status(400).json({
+    if (!slotFree) {
+      await transaction.rollback();
+      return res.status(409).json({
         success: false,
-        message: "The doctor is not available at the requested time.",
+        message: "This time slot is no longer available.",
       });
     }
 
@@ -104,36 +102,43 @@ export const bookAppointment = async (req, res) => {
         doctorId,
         appointmentDate,
         appointmentTime,
-        status: ["pending", "confirmed"],
+        status: { [Op.in]: ["PENDING", "IN_PROCESS"] },
       },
+      transaction,
     });
 
     if (existingAppointment) {
+      await transaction.rollback();
       return res.status(409).json({
         success: false,
         message: "This time slot is already booked.",
       });
     }
 
-    const appointment = await Appointment.create({
-      patientId,
-      doctorId,
-      hospitalId: resolvedHospitalId,
-      appointmentDate,
-      appointmentTime,
-      endTime: endTime || null,
-      reason: reason || null,
-      consultationType: normalizedType,
-      status: "pending",
-    });
+    const appointment = await Appointment.create(
+      {
+        patientId,
+        doctorId,
+        hospitalId: resolvedHospitalId,
+        consultationFee: doctor.consultationFee,
+        appointmentDate,
+        appointmentTime,
+        endTime,
+        reason: reason || null,
+        consultationType: normalizedType,
+        status: "PENDING",
+      },
+      { transaction }
+    );
 
-    if (normalizedType === "online") {
-      const roomName = generateJitsiRoom(appointment.id);
-      const domain = process.env.JITSI_DOMAIN || "https://meet.jit.si";
+    if (normalizedType === "ONLINE") {
+      const roomName = generateUniqueRoomName(appointment.id);
       appointment.jitsiRoomName = roomName;
-      appointment.jitsiMeetingUrl = `${domain}/${roomName}`;
-      await appointment.save();
+      appointment.jitsiMeetingUrl = buildJitsiMeetingUrl(roomName);
+      await appointment.save({ transaction });
     }
+
+    await transaction.commit();
 
     return res.status(201).json({
       success: true,
@@ -141,11 +146,222 @@ export const bookAppointment = async (req, res) => {
       data: appointment,
     });
   } catch (error) {
+    await transaction.rollback();
     console.error("Book appointment error:", error);
     return res.status(500).json({
       success: false,
       message: "Server error while booking appointment.",
-      error: error.message,
+    });
+  }
+};
+
+export const startConsultation = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
+  try {
+    const userId = req.user.id;
+    const { appointmentId } = req.params;
+
+    const user = await User.findByPk(userId, { transaction });
+    if (!user || user.role !== "doctor") {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "Only doctors can start a consultation.",
+      });
+    }
+
+    const appointment = await Appointment.findByPk(appointmentId, {
+      include: [
+        {
+          model: User,
+          as: "patient",
+          attributes: ["id", "name", "email"],
+        },
+      ],
+      transaction,
+    });
+
+    if (!appointment) {
+      await transaction.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Appointment not found.",
+      });
+    }
+
+    if (appointment.doctorId !== userId) {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to start this consultation.",
+      });
+    }
+
+    if (appointment.status !== "PENDING") {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Only pending appointments can be started.",
+      });
+    }
+
+    appointment.status = "IN_PROCESS";
+    appointment.startedAt = new Date();
+    await appointment.save({ transaction });
+
+    await transaction.commit();
+
+    await notifyPatientConsultationStarted(appointment, user);
+
+    return res.status(200).json({
+      success: true,
+      message: "Consultation started successfully.",
+      data: {
+        appointmentId: appointment.id,
+        jitsiRoomName: appointment.jitsiRoomName,
+        jitsiMeetingUrl: appointment.jitsiMeetingUrl,
+        status: appointment.status,
+        startedAt: appointment.startedAt,
+      },
+    });
+  } catch (error) {
+    await transaction.rollback();
+    console.error("Start consultation error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while starting consultation.",
+    });
+  }
+};
+
+export const joinConsultation = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { appointmentId } = req.params;
+
+    const appointment = await Appointment.findByPk(appointmentId);
+
+    if (!appointment) {
+      return res.status(404).json({
+        success: false,
+        message: "Appointment not found.",
+      });
+    }
+
+    const isPatient = appointment.patientId === userId;
+    const isDoctor = appointment.doctorId === userId;
+
+    if (!isPatient && !isDoctor) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to join this consultation.",
+      });
+    }
+
+    if (appointment.consultationType !== "ONLINE") {
+      return res.status(400).json({
+        success: false,
+        message: "This appointment is not an online consultation.",
+      });
+    }
+
+    if (appointment.status === "PENDING") {
+      return res.status(403).json({
+        success: false,
+        message: "The doctor has not started the consultation yet.",
+      });
+    }
+
+    if (appointment.status === "TERMINATED") {
+      return res.status(400).json({
+        success: false,
+        message: "This consultation has already been terminated.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "You can join the consultation.",
+      data: {
+        appointmentId: appointment.id,
+        jitsiRoomName: appointment.jitsiRoomName,
+        jitsiMeetingUrl: appointment.jitsiMeetingUrl,
+        status: appointment.status,
+      },
+    });
+  } catch (error) {
+    console.error("Join consultation error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error.",
+    });
+  }
+};
+
+export const endConsultation = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
+  try {
+    const userId = req.user.id;
+    const { appointmentId } = req.params;
+
+    const user = await User.findByPk(userId, { transaction });
+    if (!user || user.role !== "doctor") {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "Only doctors can end a consultation.",
+      });
+    }
+
+    const appointment = await Appointment.findByPk(appointmentId, { transaction });
+
+    if (!appointment) {
+      await transaction.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Appointment not found.",
+      });
+    }
+
+    if (appointment.doctorId !== userId) {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to end this consultation.",
+      });
+    }
+
+    if (appointment.status !== "IN_PROCESS") {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Only in-process consultations can be terminated.",
+      });
+    }
+
+    appointment.status = "TERMINATED";
+    appointment.terminatedAt = new Date();
+    await appointment.save({ transaction });
+
+    await transaction.commit();
+
+    return res.status(200).json({
+      success: true,
+      message: "Consultation ended successfully.",
+      data: {
+        appointmentId: appointment.id,
+        status: appointment.status,
+        terminatedAt: appointment.terminatedAt,
+      },
+    });
+  } catch (error) {
+    await transaction.rollback();
+    console.error("End consultation error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error while ending consultation.",
     });
   }
 };
@@ -153,7 +369,6 @@ export const bookAppointment = async (req, res) => {
 export const getAppointmentById = async (req, res) => {
   try {
     const userId = req.user.id;
-    const user = await User.findByPk(userId);
     const { id } = req.params;
 
     const appointment = await Appointment.findByPk(id, {
@@ -197,7 +412,6 @@ export const getAppointmentById = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Server error.",
-      error: error.message,
     });
   }
 };
@@ -245,7 +459,6 @@ export const getMyAppointments = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Server error.",
-      error: error.message,
     });
   }
 };
@@ -255,9 +468,7 @@ export const getPatientAppointments = async (req, res) => {
     const { patientId } = req.params;
 
     const appointments = await Appointment.findAll({
-      where: {
-        patientId,
-      },
+      where: { patientId },
       order: [
         ["appointmentDate", "ASC"],
         ["appointmentTime", "ASC"],
@@ -270,10 +481,8 @@ export const getPatientAppointments = async (req, res) => {
     });
   } catch (error) {
     console.error("Get patient appointments error:", error);
-
     return res.status(500).json({
       message: "Server error while retrieving appointments",
-      error: error.message,
     });
   }
 };
@@ -283,9 +492,7 @@ export const getDoctorAppointments = async (req, res) => {
     const { doctorId } = req.params;
 
     const appointments = await Appointment.findAll({
-      where: {
-        doctorId,
-      },
+      where: { doctorId },
       order: [
         ["appointmentDate", "ASC"],
         ["appointmentTime", "ASC"],
@@ -298,10 +505,8 @@ export const getDoctorAppointments = async (req, res) => {
     });
   } catch (error) {
     console.error("Get doctor appointments error:", error);
-
     return res.status(500).json({
       message: "Server error while retrieving appointments",
-      error: error.message,
     });
   }
 };
@@ -311,16 +516,12 @@ export const updateAppointmentStatus = async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
-    const allowedStatuses = [
-      "pending",
-      "confirmed",
-      "cancelled",
-      "completed",
-    ];
+    const allowedStatuses = ["PENDING", "IN_PROCESS", "TERMINATED"];
 
     if (!allowedStatuses.includes(status)) {
       return res.status(400).json({
-        message: "Invalid appointment status",
+        success: false,
+        message: "Invalid appointment status.",
       });
     }
 
@@ -328,23 +529,40 @@ export const updateAppointmentStatus = async (req, res) => {
 
     if (!appointment) {
       return res.status(404).json({
-        message: "Appointment not found",
+        success: false,
+        message: "Appointment not found.",
+      });
+    }
+
+    const validTransitions = {
+      PENDING: ["IN_PROCESS"],
+      IN_PROCESS: ["TERMINATED"],
+      TERMINATED: [],
+    };
+
+    if (!validTransitions[appointment.status].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot transition from ${appointment.status} to ${status}.`,
       });
     }
 
     appointment.status = status;
+    if (status === "IN_PROCESS") appointment.startedAt = new Date();
+    if (status === "TERMINATED") appointment.terminatedAt = new Date();
+
     await appointment.save();
 
     return res.status(200).json({
+      success: true,
       message: "Appointment status updated successfully.",
-      appointment,
+      data: appointment,
     });
   } catch (error) {
     console.error("Update appointment status error:", error);
-
     return res.status(500).json({
-      message: "Server error while updating appointment",
-      error: error.message,
+      success: false,
+      message: "Server error while updating appointment.",
     });
   }
 };

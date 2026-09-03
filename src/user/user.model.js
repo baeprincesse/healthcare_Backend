@@ -53,6 +53,18 @@ const User = sequelize.define(
       allowNull: true,
       unique: true,
     },
+
+    accountStatus: {
+      type: DataTypes.ENUM("PENDING_APPROVAL", "APPROVED", "REJECTED"),
+      allowNull: true,
+      defaultValue: null,
+    },
+
+    consultationFee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: false,
+      defaultValue: 5000,
+    },
   },
   {
     tableName: "users",

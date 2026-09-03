@@ -117,6 +117,13 @@ export const login = async (req, res) => {
       }
     );
 
+    if (user.role === "doctor" && user.accountStatus !== "APPROVED") {
+      return res.status(403).json({
+        message: "Your doctor account is awaiting System Administrator approval.",
+        accountStatus: user.accountStatus || "PENDING_APPROVAL",
+      });
+    }
+
     return res.status(200).json({
       message: "Login successful",
       token,
@@ -126,6 +133,7 @@ export const login = async (req, res) => {
         email: user.email,
         phone: user.phone,
         role: user.role,
+        accountStatus: user.accountStatus,
       },
     });
 

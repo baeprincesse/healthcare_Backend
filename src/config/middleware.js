@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import User from "../user/user.model.js";
 
 export function requireAuth(req, res, next) {
   const header = req.headers.authorization;
@@ -44,3 +45,42 @@ export function requireRole(...roles) {
     next();
   };
 }
+
+export const requireApprovedDoctor = async (req, res, next) => {
+  try {
+    if (!req.user || req.user.role !== "doctor") {
+      return res.status(403).json({
+        message: "Only doctors can access this resource.",
+      });
+    }
+
+    const user = await User.findByPk(req.user.id);
+    if (!user) {
+      return res.status(404).json({
+        message: "User not found.",
+      });
+    }
+
+    if (user.accountStatus === "REJECTED") {
+      return res.status(403).json({
+        message: "Your doctor account has been rejected by the System Administrator.",
+        accountStatus: user.accountStatus,
+      });
+    }
+
+    if (user.accountStatus !== "APPROVED") {
+      return res.status(403).json({
+        message: "Your doctor account is awaiting System Administrator approval.",
+        accountStatus: user.accountStatus || "PENDING_APPROVAL",
+      });
+    }
+
+    next();
+  } catch (error) {
+    console.error("requireApprovedDoctor error:", error);
+    return res.status(500).json({
+      message: "Server error.",
+      error: error.message,
+    });
+  }
+};

@@ -41,9 +41,9 @@ const Appointment = Sequelize.define(
     },
 
     consultationType: {
-      type: DataTypes.ENUM("on_site", "online"),
+      type: DataTypes.ENUM("ONLINE", "ON_SITE"),
       allowNull: false,
-      defaultValue: "on_site",
+      defaultValue: "ON_SITE",
     },
 
     reason: {
@@ -52,13 +52,8 @@ const Appointment = Sequelize.define(
     },
 
     status: {
-      type: DataTypes.ENUM(
-        "pending",
-        "confirmed",
-        "cancelled",
-        "completed"
-      ),
-      defaultValue: "pending",
+      type: DataTypes.ENUM("PENDING", "IN_PROCESS", "TERMINATED"),
+      defaultValue: "PENDING",
       allowNull: false,
     },
 
@@ -70,6 +65,33 @@ const Appointment = Sequelize.define(
     jitsiMeetingUrl: {
       type: DataTypes.STRING,
       allowNull: true,
+    },
+
+    startedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+
+    terminatedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+
+    consultationFee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+    },
+
+    paymentStatus: {
+      type: DataTypes.ENUM("PENDING", "PAID", "FAILED", "REFUNDED"),
+      defaultValue: "PENDING",
+      allowNull: false,
+    },
+
+    paymentReference: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      unique: true,
     },
   },
   {

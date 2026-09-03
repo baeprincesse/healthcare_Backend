@@ -3,6 +3,7 @@ import Hospital from "../user/HospitalModel.js";
 import HospitalMember from "../user/HospitalMemberModel.js";
 import bcrypt from "bcrypt";
 import { Op } from "sequelize";
+import { sendAccountConfirmationEmail } from "../services/emailService.js";
 
 const ALLOWED_ROLES = ["patient", "doctor", "hospital_admin"];
 
@@ -25,6 +26,7 @@ const registerUser = async (req, res) => {
       hospitalEmail,
       description,
       officialRegistrationNumber,
+      consultationFee,
     } = req.body;
 
     if (!role || !ALLOWED_ROLES.includes(role)) {
@@ -87,6 +89,15 @@ const registerUser = async (req, res) => {
         password: hashedPassword,
         role: "patient",
       });
+
+      const emailResult = await sendAccountConfirmationEmail(user);
+
+if (!emailResult.success) {
+  console.error(
+    "Patient account created, but confirmation email failed:",
+    emailResult.error
+  );
+}
 
       return res.status(201).json({
         success: true,
@@ -153,6 +164,8 @@ const registerUser = async (req, res) => {
         role: "doctor",
         specialty: specialty ? String(specialty).trim() : null,
         professionalRegistrationNumber: regNumber,
+        accountStatus: "PENDING_APPROVAL",
+        consultationFee: consultationFee ? parseFloat(consultationFee) : 5000,
       });
 
       await HospitalMember.create({
@@ -162,6 +175,17 @@ const registerUser = async (req, res) => {
         status: "active",
         joinedAt: new Date(),
       });
+
+     const emailResult = await sendAccountConfirmationEmail(user, {
+  specialty: user.specialty,
+});
+
+if (!emailResult.success) {
+  console.error(
+    "Doctor account created, but confirmation email failed:",
+    emailResult.error
+  );
+}
 
       return res.status(201).json({
         success: true,
@@ -255,6 +279,17 @@ const registerUser = async (req, res) => {
           joinedAt: new Date(),
         });
       }
+
+     const emailResult = await sendAccountConfirmationEmail(user, {
+  hospitalName: hospital.name,
+});
+
+if (!emailResult.success) {
+  console.error(
+    "Hospital administrator account created, but confirmation email failed:",
+    emailResult.error
+  );
+}
 
       return res.status(201).json({
         success: true,
@@ -379,6 +414,7 @@ export const getDoctorProfile = async (req, res) => {
         role: user.role,
         specialty: user.specialty,
         professionalRegistrationNumber: user.professionalRegistrationNumber,
+        consultationFee: parseFloat(user.consultationFee) || 5000,
       },
       hospital: membership?.hospital
         ? { id: membership.hospital.id, name: membership.hospital.name, city: membership.hospital.city }
@@ -407,7 +443,7 @@ export const updateDoctorProfile = async (req, res) => {
       });
     }
 
-    const { specialty, professionalRegistrationNumber } = req.body;
+    const { specialty, professionalRegistrationNumber, consultationFee } = req.body;
 
     if (professionalRegistrationNumber !== undefined) {
       const regNumber = String(professionalRegistrationNumber).trim();
@@ -447,6 +483,17 @@ export const updateDoctorProfile = async (req, res) => {
       user.specialty = specialty ? String(specialty).trim() : null;
     }
 
+    if (consultationFee !== undefined) {
+      const fee = parseFloat(consultationFee);
+      if (isNaN(fee) || fee < 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Consultation fee must be a valid positive number.",
+        });
+      }
+      user.consultationFee = fee;
+    }
+
     await user.save();
 
     return res.status(200).json({
@@ -460,6 +507,7 @@ export const updateDoctorProfile = async (req, res) => {
         role: user.role,
         specialty: user.specialty,
         professionalRegistrationNumber: user.professionalRegistrationNumber,
+        consultationFee: parseFloat(user.consultationFee) || 5000,
       },
     });
   } catch (error) {
