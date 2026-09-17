@@ -1,11 +1,65 @@
+import fs from "fs";
+import path from "path";
+import { Op } from "sequelize";
 import MedicalRecord from "../user/MedicalRecordModel.js";
-import MedicalRecordAccess from "../user/MedicalRecordAccessModel.js";
+import MedicalRecordAccess, { ACCESS_STATUS } from "../user/MedicalRecordAccessModel.js";
 import Appointment from "../user/AppointmentModel.js";
+import {
+  findAuthorizedAccess,
+  resolveRecordAccess,
+  RECORD_ACCESS_CONSULTATION_STATUS,
+} from "../services/medicalRecordAccessService.js";
 import User from "../user/user.model.js";
 import Hospital from "../user/HospitalModel.js";
 import HospitalMember from "../user/HospitalMemberModel.js";
 import { getIO } from "../config/io.js";
 import Notification from "../user/NotificationModel.js";
+import { createMedicalRecordPdf } from "../services/medicalRecordPdfService.js";
+import Prescription from "../user/PrescriptionModel.js";
+import PrescriptionItem from "../user/PrescriptionItemModel.js";
+import PatientProfile from "../user/PatientProfileModel.js";
+import {
+  decryptMedicalRecord,
+  decryptMedicalRecords,
+} from "../utils/encryption.js";
+import { uploadBasePath } from "../config/upload.js";
+
+export const uploadPatientMedicalDocument = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: "No medical document was uploaded." });
+    }
+
+    const patientId = req.user.id;
+    const { title, description } = req.body;
+    const storedPath = path.join(uploadBasePath, req.file.filename).replace(/\\/g, "/");
+
+    const record = await MedicalRecord.create({
+      patientId,
+      doctorId: patientId,
+      appointmentId: null,
+      diagnosis: title ? `Uploaded document: ${title}` : null,
+      symptoms: description ? description : null,
+      observations: storedPath,
+      treatment: null,
+      prescription: null,
+      doctorNotes: null,
+      recommendations: null,
+    });
+
+    return res.status(201).json({
+      message: "Medical document uploaded successfully.",
+      record: decryptMedicalRecord(record),
+      file: {
+        originalName: req.file.originalname,
+        storedPath,
+      },
+    });
+  } catch (error) {
+    console.error("Upload patient document error:", error);
+    return res.status(500).json({ message: "Server error while uploading the medical document." });
+  }
+};
 
 export const createMedicalRecord = async (req, res) => {
   try {
@@ -35,17 +89,27 @@ export const createMedicalRecord = async (req, res) => {
       });
     }
 
-    if (appointment.status !== "IN_PROCESS") {
+    if (patientId && Number(patientId) !== appointment.patientId) {
+      return res.status(403).json({
+        message: "The patient supplied does not match this appointment",
+      });
+    }
+
+    if (appointment.status !== RECORD_ACCESS_CONSULTATION_STATUS) {
       return res.status(400).json({
         message: "Consultation is not in progress",
       });
     }
 
-    const access = await MedicalRecordAccess.findOne({
-      where: { patientId: appointment.patientId, doctorId, authorized: true },
+    // Requires an active authorization for this exact doctor, patient and
+    // appointment. Adding a record is never implied by the appointment alone.
+    const { authorized } = await resolveRecordAccess({
+      doctorId,
+      patientId: appointment.patientId,
+      appointmentId: appointment.id,
     });
 
-    if (!access) {
+    if (!authorized) {
       return res.status(403).json({
         message: "Patient has not authorized you to access their medical records",
       });
@@ -92,15 +156,142 @@ export const createMedicalRecord = async (req, res) => {
           attributes: ["id", "name", "specialty", "professionalRegistrationNumber"],
         },
         { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
       ],
     });
 
     return res.status(201).json({
       message: "Medical record created successfully",
-      record: recordWithAssociations,
+      record: decryptMedicalRecord(recordWithAssociations),
     });
   } catch (error) {
     console.error("Create medical record error:", error);
+    return res.status(500).json({
+      message: "Server error",
+      error: error.message,
+    });
+  }
+};
+
+export const updateMedicalRecord = async (req, res) => {
+  try {
+    const doctorId = req.user.id;
+    const { id } = req.params;
+    const {
+      diagnosis,
+      symptoms,
+      observations,
+      treatment,
+      prescription,
+      doctorNotes,
+      recommendations,
+    } = req.body;
+
+    const record = await MedicalRecord.findByPk(id);
+    if (!record) {
+      return res.status(404).json({ message: "Medical record not found" });
+    }
+
+    // A doctor only ever edits a record they authored. Editing someone else's
+    // entry would silently overwrite another clinician's note.
+    if (record.doctorId !== doctorId) {
+      return res.status(403).json({
+        message: "You can only modify medical records you created",
+      });
+    }
+
+    // Editing is a write to the record, so it carries the same requirements as
+    // creating one: an appointment that is currently IN_PROCESS and an ACCEPTED
+    // authorization bound to that same appointment.
+    const { authorized, appointment, reason } = await resolveRecordAccess({
+      doctorId,
+      patientId: record.patientId,
+      appointmentId: record.appointmentId,
+    });
+
+    if (!authorized) {
+      const messages = {
+        consultation_not_in_process:
+          "Medical records can only be modified during an active consultation",
+        no_authorization_for_appointment:
+          "Patient has not authorized you to access their medical records",
+      };
+      return res.status(403).json({
+        message:
+          messages[reason] ||
+          "You are not allowed to modify this medical record",
+      });
+    }
+
+    const editableFields = [
+      "diagnosis",
+      "symptoms",
+      "observations",
+      "treatment",
+      "prescription",
+      "doctorNotes",
+      "recommendations",
+    ];
+
+    // Only overwrite the fields the doctor actually sent, so a partial edit
+    // cannot blank out the parts of the record they did not touch.
+    editableFields.forEach((field) => {
+      if (req.body[field] !== undefined) {
+        record[field] = req.body[field] === "" ? null : req.body[field];
+      }
+    });
+
+    await record.save();
+
+    await Notification.create({
+      userId: record.patientId,
+      type: "other",
+      title: "Medical Record Updated",
+      message: "A medical record from your consultation has been updated.",
+      appointmentId: record.appointmentId,
+      isRead: false,
+    });
+
+    const io = getIO();
+    if (io) {
+      io.to(`user_${record.patientId}`).emit("medical_record:updated", {
+        recordId: record.id,
+        appointmentId: record.appointmentId,
+        doctorId,
+        message: "A medical record from your consultation has been updated.",
+      });
+    }
+
+    const updatedRecord = await MedicalRecord.findByPk(record.id, {
+      include: [
+        { model: User, as: "patient", attributes: ["id", "name", "email", "phone"] },
+        {
+          model: User,
+          as: "doctor",
+          attributes: ["id", "name", "specialty", "professionalRegistrationNumber"],
+        },
+        { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
+      ],
+    });
+
+    return res.status(200).json({
+      message: "Medical record updated successfully",
+      record: decryptMedicalRecord(updatedRecord),
+    });
+  } catch (error) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ message: error.message });
+    }
+    console.error("Update medical record error:", error);
     return res.status(500).json({
       message: "Server error",
       error: error.message,
@@ -134,13 +325,21 @@ export const getPatientMedicalRecords = async (req, res) => {
           ],
         },
         { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
       ],
       order: [["createdAt", "DESC"]],
     });
 
+    const healthProfile = await PatientProfile.findOne({ where: { userId: patientId } });
+
     return res.status(200).json({
       message: "Medical records retrieved successfully",
-      records,
+      records: decryptMedicalRecords(records),
+      healthProfile,
     });
   } catch (error) {
     console.error("Get patient medical records error:", error);
@@ -155,18 +354,35 @@ export const getDoctorMedicalRecords = async (req, res) => {
   try {
     const doctorId = req.user.id;
 
+    // Only return records for patients who have authorized this doctor.
+    // An ACCEPTED grant counts even if the legacy `authorized` flag drifted; a
+    // rejected/withdrawn grant always hides the records again.
+    const authorizedAccesses = await MedicalRecordAccess.findAll({
+      where: { doctorId, status: ACCESS_STATUS.ACCEPTED },
+      attributes: ["patientId"],
+    });
+    const authorizedPatientIds = authorizedAccesses.map((a) => a.patientId);
+
     const records = await MedicalRecord.findAll({
-      where: { doctorId },
+      where: {
+        doctorId,
+        patientId: { [Op.in]: authorizedPatientIds },
+      },
       include: [
         { model: User, as: "patient", attributes: ["id", "name", "email", "phone"] },
         { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
       ],
       order: [["createdAt", "DESC"]],
     });
 
     return res.status(200).json({
       message: "Medical records retrieved successfully",
-      records,
+      records: decryptMedicalRecords(records),
     });
   } catch (error) {
     console.error("Get doctor medical records error:", error);
@@ -209,6 +425,11 @@ export const getMedicalRecordById = async (req, res) => {
           ],
         },
         { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
       ],
     });
 
@@ -218,15 +439,16 @@ export const getMedicalRecordById = async (req, res) => {
       });
     }
 
-    if (userRole === "patient" && record.patientId !== userId) {
+    if (userRole === "PATIENT" && record.patientId !== userId) {
       return res.status(403).json({
         message: "You do not have permission to view this record",
       });
     }
 
-    if (userRole === "doctor") {
-      const access = await MedicalRecordAccess.findOne({
-        where: { patientId: record.patientId, doctorId: userId, authorized: true },
+    if (userRole === "DOCTOR") {
+      const access = await findAuthorizedAccess({
+        doctorId: userId,
+        patientId: record.patientId,
       });
       if (!access && record.doctorId !== userId) {
         return res.status(403).json({
@@ -237,7 +459,7 @@ export const getMedicalRecordById = async (req, res) => {
 
     return res.status(200).json({
       message: "Medical record retrieved successfully",
-      record,
+      record: decryptMedicalRecord(record),
     });
   } catch (error) {
     console.error("Get medical record error:", error);
@@ -266,17 +488,19 @@ export const getMedicalRecordForConsultation = async (req, res) => {
       });
     }
 
-    if (appointment.status !== "IN_PROCESS") {
+    if (appointment.status !== RECORD_ACCESS_CONSULTATION_STATUS) {
       return res.status(400).json({
-        message: "Consultation is not in progress",
+        message: "Consultation is not available for this appointment",
       });
     }
 
-    const access = await MedicalRecordAccess.findOne({
-      where: { patientId: appointment.patientId, doctorId, authorized: true },
+    const { authorized } = await resolveRecordAccess({
+      doctorId,
+      patientId: appointment.patientId,
+      appointmentId: appointment.id,
     });
 
-    if (!access) {
+    if (!authorized) {
       return res.status(403).json({
         message: "Patient has not authorized you to access their medical records",
         authorized: false,
@@ -296,10 +520,13 @@ export const getMedicalRecordForConsultation = async (req, res) => {
       order: [["createdAt", "DESC"]],
     });
 
+    const healthProfile = await PatientProfile.findOne({ where: { userId: appointment.patientId } });
+
     return res.status(200).json({
       message: "Medical records retrieved successfully",
-      records,
       authorized: true,
+      records: decryptMedicalRecords(records),
+      healthProfile,
     });
   } catch (error) {
     console.error("Get medical record for consultation error:", error);
@@ -314,7 +541,6 @@ export const downloadMedicalRecord = async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    const userRole = req.user.role;
 
     const record = await MedicalRecord.findByPk(id, {
       include: [
@@ -342,6 +568,11 @@ export const downloadMedicalRecord = async (req, res) => {
           ],
         },
         { model: Appointment, as: "appointment" },
+        {
+          model: Prescription,
+          as: "structuredPrescription",
+          include: [{ model: PrescriptionItem, as: "items" }],
+        },
       ],
     });
 
@@ -351,80 +582,47 @@ export const downloadMedicalRecord = async (req, res) => {
       });
     }
 
-    if (userRole === "patient" && record.patientId !== userId) {
+    if (req.user.role !== "PATIENT") {
+      return res.status(403).json({
+        message: "Only patients can download medical records",
+      });
+    }
+
+    if (record.patientId !== userId) {
       return res.status(403).json({
         message: "You do not have permission to download this record",
       });
     }
 
-    if (userRole === "doctor") {
-      const access = await MedicalRecordAccess.findOne({
-        where: { patientId: record.patientId, doctorId: userId, authorized: true },
+    if (!record.appointment) {
+      return res.status(404).json({
+        message: "Appointment not found for this medical record",
       });
-      if (!access && record.doctorId !== userId) {
-        return res.status(403).json({
-          message: "You do not have permission to download this record",
-        });
-      }
     }
 
-    const patientName = record.patient?.name || "Unknown";
-    const doctorName = record.doctor?.name || "Unknown";
-    const hospitalName = record.doctor?.memberships?.[0]?.hospital?.name || "N/A";
-    const appointmentDate = record.appointment?.appointmentDate || "N/A";
+    const hospital = await Hospital.findByPk(record.appointment.hospitalId);
+    if (!hospital) {
+      return res.status(404).json({
+        message: "Hospital not found for this medical record",
+      });
+    }
 
-    const content = `
-MEDICAL RECORD
-==============
-
-Patient: ${patientName}
-Doctor: Dr. ${doctorName}
-Specialty: ${record.doctor?.specialty || "N/A"}
-Hospital: ${hospitalName}
-Date: ${appointmentDate}
-
-DIAGNOSIS
----------
-${record.diagnosis || "N/A"}
-
-SYMPTOMS
---------
-${record.symptoms || "N/A"}
-
-OBSERVATIONS
-------------
-${record.observations || "N/A"}
-
-TREATMENT
----------
-${record.treatment || "N/A"}
-
-PRESCRIPTION
-------------
-${record.prescription || "N/A"}
-
-DOCTOR'S NOTES
---------------
-${record.doctorNotes || "N/A"}
-
-RECOMMENDATIONS
----------------
-${record.recommendations || "N/A"}
-
-Created: ${record.createdAt}
-    `.trim();
-
-    res.setHeader("Content-Type", "text/plain");
+    const decryptedRecord = decryptMedicalRecord(record);
+    const { doc, recordNumber } = createMedicalRecordPdf(decryptedRecord, hospital);
+    res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="medical-record-${id}.txt"`
+      `attachment; filename="Medical_Record_${recordNumber}.pdf"`
     );
-    return res.send(content);
+    doc.pipe(res);
+    doc.end();
   } catch (error) {
     console.error("Download medical record error:", error);
-    return res.status(500).json({
-      message: "Server error",
-      error: error.message,
-    });
+    if (!res.headersSent) {
+      return res.status(500).json({
+        message: "Unable to generate the medical record PDF",
+      });
+    }
+    return res.end();
   }
 };

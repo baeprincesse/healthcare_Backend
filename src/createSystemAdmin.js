@@ -25,7 +25,7 @@ const createSystemAdmin = async () => {
         name: "System Administrator",
         phone: "+237600000000",
         password: hashedPassword,
-        role: "system_admin",
+        role: "SUPER_ADMINISTRATOR",
       });
 
       console.log("================================");
@@ -46,7 +46,7 @@ const createSystemAdmin = async () => {
       email,
       phone: "+237600000000",
       password: hashedPassword,
-      role: "system_admin",
+      role: "SUPER_ADMINISTRATOR",
     });
 
     console.log("================================");

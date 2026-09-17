@@ -23,7 +23,6 @@ const Invitation = sequelize.define(
     role: {
       type: DataTypes.ENUM(
         "doctor",
-        "secretary",
         "admin"
       ),
       allowNull: false,

@@ -48,7 +48,7 @@ const Payment = sequelize.define(
     },
 
     status: {
-      type: DataTypes.ENUM("PENDING", "SUCCESS", "FAILED", "EXPIRED"),
+      type: DataTypes.ENUM("PENDING", "PROCESSING", "SUCCESS", "COMPLETED", "FAILED", "EXPIRED"),
       defaultValue: "PENDING",
       allowNull: false,
     },

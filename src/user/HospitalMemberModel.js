@@ -23,8 +23,7 @@ const HospitalMember = sequelize.define(
     role: {
       type: DataTypes.ENUM(
         "admin",
-        "doctor",
-        "secretary"
+        "doctor"
       ),
       allowNull: false,
     },
@@ -33,7 +32,13 @@ const HospitalMember = sequelize.define(
       type: DataTypes.ENUM(
         "active",
         "inactive",
-        "pending"
+        "pending",
+        "affiliation_pending",
+        "affiliation_accepted",
+        "affiliation_rejected",
+        "invitation_pending",
+        "invitation_accepted",
+        "invitation_rejected"
       ),
       allowNull: false,
       defaultValue: "active",

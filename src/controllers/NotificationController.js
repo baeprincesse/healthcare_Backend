@@ -2,11 +2,13 @@ import Notification from "../user/NotificationModel.js";
 import {
   markNotificationRead,
   markAllNotificationsRead,
+  createUpcomingAppointmentReminders,
 } from "../services/notificationService.js";
 
 export const getUserNotifications = async (req, res) => {
   try {
     const userId = req.user.id;
+    await createUpcomingAppointmentReminders(userId);
     const notifications = await Notification.findAll({
       where: { userId },
       order: [["createdAt", "DESC"]],

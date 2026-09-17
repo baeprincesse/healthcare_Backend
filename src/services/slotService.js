@@ -52,7 +52,7 @@ export async function getAvailableSlots(doctorId, hospitalId, date) {
     where: {
       doctorId,
       appointmentDate: date,
-      status: { [Op.in]: ["PENDING", "IN_PROCESS"] },
+      status: { [Op.in]: ["DRAFT", "PENDING", "CONFIRMED", "RESCHEDULED", "REASSIGN", "IN_PROCESS"] },
     },
   });
 
@@ -118,7 +118,7 @@ export async function isSlotAvailable(doctorId, hospitalId, date, startTime, end
     where: {
       doctorId,
       appointmentDate: date,
-      status: { [Op.in]: ["PENDING", "IN_PROCESS"] },
+      status: { [Op.in]: ["DRAFT", "PENDING", "CONFIRMED", "RESCHEDULED", "REASSIGN", "IN_PROCESS"] },
       [Op.or]: [
         {
           appointmentTime: { [Op.lt]: endTime || minutesToTime(endMin) },

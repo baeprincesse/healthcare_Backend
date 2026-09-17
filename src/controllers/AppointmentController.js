@@ -1,13 +1,45 @@
 import { sequelize } from "../config/db.js";
 import Appointment from "../user/AppointmentModel.js";
+import MedicalRecordAccess, { ACCESS_STATUS } from "../user/MedicalRecordAccessModel.js";
+import {
+  applyAccessDecision,
+  reconcileAccessOnConsultationStart,
+} from "../services/medicalRecordAccessService.js";
 import User from "../user/user.model.js";
 import HospitalMember from "../user/HospitalMemberModel.js";
 import { Op } from "sequelize";
 import { generateUniqueRoomName, buildJitsiMeetingUrl } from "../services/jitsiService.js";
-import { notifyPatientConsultationStarted } from "../services/notificationService.js";
+import { notifyPatientConsultationStarted, notifyAppointmentConfirmed, notifyAppointmentDisapproved, notifyAppointmentRescheduled, notifyAppointmentReassigned, notifyAppointmentNoShow } from "../services/notificationService.js";
 import { isSlotAvailable } from "../services/slotService.js";
+import { finalizePrescriptionsForAppointment } from "./PrescriptionController.js";
 
 const APPOINTMENT_DURATION_MINUTES = 30;
+
+// ============================================================
+// CENTRALIZED APPOINTMENT STATE MACHINE
+// ============================================================
+
+const APPOINTMENT_TRANSITIONS = {
+  DRAFT: ["PENDING"],
+  PENDING: ["CONFIRMED", "DISAPPROVED", "IN_PROCESS"],
+  DISAPPROVED: [],
+  CONFIRMED: ["RESCHEDULED", "REASSIGN", "NO_SHOW", "IN_PROCESS"],
+  RESCHEDULED: ["CONFIRMED"],
+  REASSIGN: ["CONFIRMED"],
+  IN_PROCESS: ["TERMINATED"],
+  TERMINATED: [],
+  NO_SHOW: [],
+};
+
+const TERMINAL_STATES = ["DISAPPROVED", "TERMINATED", "NO_SHOW"];
+
+function canTransition(currentStatus, newStatus) {
+  return (APPOINTMENT_TRANSITIONS[currentStatus] || []).includes(newStatus);
+}
+
+function isTerminal(status) {
+  return TERMINAL_STATES.includes(status);
+}
 
 function addMinutesToTime(timeStr, minutes) {
   const [h, m] = timeStr.split(":").map(Number);
@@ -29,6 +61,7 @@ export const bookAppointment = async (req, res) => {
       appointmentTime,
       reason,
       consultationType,
+      grantMedicalRecordAccess,
     } = req.body;
 
     if (!doctorId || !appointmentDate || !appointmentTime) {
@@ -43,7 +76,7 @@ export const bookAppointment = async (req, res) => {
       consultationType === "ONLINE" ? "ONLINE" : "ON_SITE";
 
     const doctor = await User.findOne({
-      where: { id: doctorId, role: "doctor" },
+      where: { id: doctorId, role: "DOCTOR" },
       transaction,
     });
 
@@ -126,7 +159,7 @@ export const bookAppointment = async (req, res) => {
         endTime,
         reason: reason || null,
         consultationType: normalizedType,
-        status: "PENDING",
+        status: "DRAFT",
       },
       { transaction }
     );
@@ -138,7 +171,29 @@ export const bookAppointment = async (req, res) => {
       await appointment.save({ transaction });
     }
 
+    if (grantMedicalRecordAccess === true) {
+      const [access] = await MedicalRecordAccess.findOrCreate({
+        where: { patientId, doctorId, appointmentId: appointment.id },
+        defaults: {
+          patientId,
+          doctorId,
+          appointmentId: appointment.id,
+          status: ACCESS_STATUS.PENDING,
+          authorized: false,
+        },
+        transaction,
+      });
+
+      // The patient explicitly granted access while booking this appointment.
+      applyAccessDecision(access, ACCESS_STATUS.ACCEPTED);
+      await access.save({ transaction });
+    }
+
     await transaction.commit();
+
+    // DRAFT → PENDING transition
+    appointment.status = "PENDING";
+    await appointment.save();
 
     return res.status(201).json({
       success: true,
@@ -163,7 +218,7 @@ export const startConsultation = async (req, res) => {
     const { appointmentId } = req.params;
 
     const user = await User.findByPk(userId, { transaction });
-    if (!user || user.role !== "doctor") {
+    if (!user || user.role !== "DOCTOR") {
       await transaction.rollback();
       return res.status(403).json({
         success: false,
@@ -198,17 +253,27 @@ export const startConsultation = async (req, res) => {
       });
     }
 
-    if (appointment.status !== "PENDING") {
+    // CONFIRMED → IN_PROCESS
+    if (!canTransition(appointment.status, "IN_PROCESS")) {
       await transaction.rollback();
       return res.status(400).json({
         success: false,
-        message: "Only pending appointments can be started.",
+        message: `Cannot start consultation from state ${appointment.status}. Only CONFIRMED appointments can be started.`,
       });
     }
 
     appointment.status = "IN_PROCESS";
     appointment.startedAt = new Date();
     await appointment.save({ transaction });
+
+    // Starting a consultation does not authorize anything by itself. It only
+    // makes sure a patient-accepted request for this appointment is not still
+    // marked PENDING; an unanswered request stays pending on purpose.
+    await reconcileAccessOnConsultationStart({
+      doctorId: appointment.doctorId,
+      patientId: appointment.patientId,
+      appointmentId: appointment.id,
+    });
 
     await transaction.commit();
 
@@ -266,7 +331,7 @@ export const joinConsultation = async (req, res) => {
       });
     }
 
-    if (appointment.status === "PENDING") {
+    if (appointment.status === "PENDING" || appointment.status === "CONFIRMED") {
       return res.status(403).json({
         success: false,
         message: "The doctor has not started the consultation yet.",
@@ -277,6 +342,13 @@ export const joinConsultation = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "This consultation has already been terminated.",
+      });
+    }
+
+    if (isTerminal(appointment.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `This appointment is in a terminal state: ${appointment.status}.`,
       });
     }
 
@@ -307,7 +379,7 @@ export const endConsultation = async (req, res) => {
     const { appointmentId } = req.params;
 
     const user = await User.findByPk(userId, { transaction });
-    if (!user || user.role !== "doctor") {
+    if (!user || user.role !== "DOCTOR") {
       await transaction.rollback();
       return res.status(403).json({
         success: false,
@@ -333,17 +405,19 @@ export const endConsultation = async (req, res) => {
       });
     }
 
-    if (appointment.status !== "IN_PROCESS") {
+    // IN_PROCESS → TERMINATED
+    if (!canTransition(appointment.status, "TERMINATED")) {
       await transaction.rollback();
       return res.status(400).json({
         success: false,
-        message: "Only in-process consultations can be terminated.",
+        message: `Cannot end consultation from state ${appointment.status}. Only IN_PROCESS consultations can be terminated.`,
       });
     }
 
     appointment.status = "TERMINATED";
     appointment.terminatedAt = new Date();
     await appointment.save({ transaction });
+    await finalizePrescriptionsForAppointment(appointment.id, transaction);
 
     await transaction.commit();
 
@@ -429,7 +503,8 @@ export const getMyAppointments = async (req, res) => {
     }
 
     let where = {};
-    if (user.role === "doctor") {
+    const patientMode = req.headers["x-active-mode"] === "patient";
+    if (user.role === "DOCTOR" && !patientMode) {
       where.doctorId = userId;
     } else {
       where.patientId = userId;
@@ -440,7 +515,7 @@ export const getMyAppointments = async (req, res) => {
       include: [
         {
           model: User,
-          as: user.role === "doctor" ? "patient" : "doctor",
+          as: user.role === "DOCTOR" ? "patient" : "doctor",
           attributes: ["id", "name", "email", "phone", "specialty"],
         },
       ],
@@ -514,16 +589,9 @@ export const getDoctorAppointments = async (req, res) => {
 export const updateAppointmentStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
-
-    const allowedStatuses = ["PENDING", "IN_PROCESS", "TERMINATED"];
-
-    if (!allowedStatuses.includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid appointment status.",
-      });
-    }
+    const { status, newDate, newTime, newDoctorId } = req.body;
+    const userId = req.user.id;
+    const userRole = req.user.role;
 
     const appointment = await Appointment.findByPk(id);
 
@@ -534,28 +602,122 @@ export const updateAppointmentStatus = async (req, res) => {
       });
     }
 
-    const validTransitions = {
-      PENDING: ["IN_PROCESS"],
-      IN_PROCESS: ["TERMINATED"],
-      TERMINATED: [],
-    };
-
-    if (!validTransitions[appointment.status].includes(status)) {
+    if (isTerminal(appointment.status)) {
       return res.status(400).json({
         success: false,
-        message: `Cannot transition from ${appointment.status} to ${status}.`,
+        message: `Cannot modify an appointment in terminal state: ${appointment.status}.`,
       });
     }
 
-    appointment.status = status;
-    if (status === "IN_PROCESS") appointment.startedAt = new Date();
-    if (status === "TERMINATED") appointment.terminatedAt = new Date();
+    // Determine the target state based on the action
+    let targetStatus = null;
 
+    if (status) {
+      // Direct status update via the generic endpoint
+      if (!canTransition(appointment.status, status)) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot transition from ${appointment.status} to ${status}.`,
+        });
+      }
+      targetStatus = status;
+    }
+
+    if (!targetStatus) {
+      return res.status(400).json({
+        success: false,
+        message: "No valid status transition requested.",
+      });
+    }
+
+    // Role-based permission checks
+    const isPatient = appointment.patientId === userId;
+    const isDoctor = appointment.doctorId === userId;
+
+    if (userRole === "PATIENT" && !isPatient) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only manage your own appointments.",
+      });
+    }
+    if (userRole === "DOCTOR" && !isDoctor) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only manage your own appointments.",
+      });
+    }
+
+    // Apply state-specific side effects
+    if (targetStatus === "IN_PROCESS") {
+      if (userRole !== "DOCTOR" || !isDoctor) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the assigned doctor can start a consultation.",
+        });
+      }
+      appointment.startedAt = new Date();
+    }
+
+    if (targetStatus === "TERMINATED") {
+      if (userRole !== "DOCTOR" || !isDoctor) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the assigned doctor can end a consultation.",
+        });
+      }
+      appointment.terminatedAt = new Date();
+    }
+
+    if (targetStatus === "RESCHEDULED") {
+      if (userRole !== "DOCTOR" || !isDoctor) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the assigned doctor can reschedule an appointment.",
+        });
+      }
+      if (newDate) appointment.appointmentDate = newDate;
+      if (newTime) appointment.appointmentTime = newTime;
+    }
+
+    if (targetStatus === "REASSIGN") {
+      if (userRole !== "DOCTOR" || !isDoctor) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the assigned doctor can reassign an appointment.",
+        });
+      }
+      if (newDoctorId) appointment.doctorId = newDoctorId;
+    }
+
+    if (targetStatus === "NO_SHOW") {
+      if (userRole !== "DOCTOR" || !isDoctor) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the assigned doctor can mark an appointment as no-show.",
+        });
+      }
+    }
+
+    appointment.status = targetStatus;
     await appointment.save();
+
+    // Trigger notifications for state changes
+    if (targetStatus === "CONFIRMED") {
+      const doctor = await User.findByPk(appointment.doctorId);
+      await notifyAppointmentConfirmed(appointment, doctor);
+    } else if (targetStatus === "DISAPPROVED") {
+      await notifyAppointmentDisapproved(appointment);
+    } else if (targetStatus === "RESCHEDULED") {
+      await notifyAppointmentRescheduled(appointment);
+    } else if (targetStatus === "REASSIGN") {
+      await notifyAppointmentReassigned(appointment);
+    } else if (targetStatus === "NO_SHOW") {
+      await notifyAppointmentNoShow(appointment);
+    }
 
     return res.status(200).json({
       success: true,
-      message: "Appointment status updated successfully.",
+      message: `Appointment transitioned to ${targetStatus}.`,
       data: appointment,
     });
   } catch (error) {

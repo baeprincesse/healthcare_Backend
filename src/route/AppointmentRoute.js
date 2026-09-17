@@ -18,7 +18,7 @@ router.get("/my", requireAuth, getMyAppointments);
 router.get("/:id", requireAuth, getAppointmentById);
 router.get("/patient/:patientId", getPatientAppointments);
 router.get("/doctor/:doctorId", getDoctorAppointments);
-router.patch("/:id/status", updateAppointmentStatus);
+router.patch("/:id/status", requireAuth, updateAppointmentStatus);
 router.post("/:appointmentId/start", requireAuth, requireApprovedDoctor, startConsultation);
 router.get("/:appointmentId/join", requireAuth, joinConsultation);
 router.post("/:appointmentId/end", requireAuth, requireApprovedDoctor, endConsultation);

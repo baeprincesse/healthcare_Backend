@@ -9,9 +9,10 @@ import { requireAuth, requireRole } from "../config/middleware.js";
 
 const router = express.Router();
 
-router.get("/pending", requireAuth, requireRole("system_admin"), getPendingDoctors);
-router.get("/all", requireAuth, requireRole("system_admin"), getAllDoctorsWithStatus);
-router.patch("/:id/approve", requireAuth, requireRole("system_admin"), approveDoctor);
-router.patch("/:id/reject", requireAuth, requireRole("system_admin"), rejectDoctor);
+// Super Administrator can see all pending doctors
+router.get("/pending", requireAuth, requireRole("SUPER_ADMINISTRATOR"), getPendingDoctors);
+router.get("/all", requireAuth, requireRole("SUPER_ADMINISTRATOR"), getAllDoctorsWithStatus);
+router.patch("/:id/approve", requireAuth, requireRole("SUPER_ADMINISTRATOR", "HEAD_ADMINISTRATOR"), approveDoctor);
+router.patch("/:id/reject", requireAuth, requireRole("SUPER_ADMINISTRATOR", "HEAD_ADMINISTRATOR"), rejectDoctor);
 
 export default router;

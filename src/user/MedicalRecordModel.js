@@ -1,5 +1,40 @@
 import { DataTypes } from "sequelize";
 import { sequelize } from "../config/db.js";
+import {
+  encryptMedicalRecord,
+  isEncryptedValue,
+  encryptText,
+} from "../utils/encryption.js";
+
+function encryptSensitiveFields(instance) {
+  if (!instance || !instance.constructor || !instance.getDataValue) {
+    return;
+  }
+
+  const payload = encryptMedicalRecord(instance.toJSON ? instance.toJSON() : instance);
+
+  for (const field of [
+    "diagnosis",
+    "symptoms",
+    "observations",
+    "treatment",
+    "prescription",
+    "doctorNotes",
+    "recommendations",
+  ]) {
+    const value = payload[field];
+    if (value === null || value === undefined || value === "") {
+      instance.setDataValue(field, value);
+      continue;
+    }
+
+    if (!isEncryptedValue(value)) {
+      instance.setDataValue(field, encryptText(value));
+    } else {
+      instance.setDataValue(field, value);
+    }
+  }
+}
 
 const MedicalRecord = sequelize.define(
   "MedicalRecord",
@@ -22,7 +57,7 @@ const MedicalRecord = sequelize.define(
 
     appointmentId: {
       type: DataTypes.INTEGER,
-      allowNull: false,
+      allowNull: true,
     },
 
     diagnosis: {
@@ -63,6 +98,10 @@ const MedicalRecord = sequelize.define(
   {
     tableName: "medical_records",
     timestamps: true,
+    hooks: {
+      beforeCreate: encryptSensitiveFields,
+      beforeUpdate: encryptSensitiveFields,
+    },
   }
 );
 

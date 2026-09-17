@@ -16,7 +16,17 @@ const Notification = sequelize.define(
     },
 
     type: {
-      type: DataTypes.ENUM("consultation_started", "appointment_confirmed", "other"),
+      type: DataTypes.ENUM(
+        "consultation_started",
+        "appointment_confirmed",
+        "appointment_reminder",
+        "prescription",
+        "payment",
+        "record",
+        "affiliation_request",
+        "invitation",
+        "other"
+      ),
       allowNull: false,
       defaultValue: "other",
     },

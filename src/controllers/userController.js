@@ -4,8 +4,10 @@ import HospitalMember from "../user/HospitalMemberModel.js";
 import bcrypt from "bcrypt";
 import { Op } from "sequelize";
 import { sendAccountConfirmationEmail } from "../services/emailService.js";
+import PatientProfile from "../user/PatientProfileModel.js";
+import { notifyDoctorAffiliationRequest } from "../services/notificationService.js";
 
-const ALLOWED_ROLES = ["patient", "doctor", "hospital_admin"];
+const ALLOWED_ROLES = ["PATIENT", "DOCTOR", "HEAD_ADMINISTRATOR", "SUPER_ADMINISTRATOR"];
 
 const registerUser = async (req, res) => {
   try {
@@ -81,23 +83,26 @@ const registerUser = async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    if (role === "patient") {
+    if (role === "PATIENT") {
       const user = await User.create({
         name,
         email,
         phone,
         password: hashedPassword,
-        role: "patient",
+        role: "PATIENT",
+        accountStatus: "APPROVED",
       });
+
+      await PatientProfile.create({ userId: user.id });
 
       const emailResult = await sendAccountConfirmationEmail(user);
 
-if (!emailResult.success) {
-  console.error(
-    "Patient account created, but confirmation email failed:",
-    emailResult.error
-  );
-}
+      if (!emailResult.success) {
+        console.error(
+          "Patient account created, but confirmation email failed:",
+          emailResult.error
+        );
+      }
 
       return res.status(201).json({
         success: true,
@@ -112,7 +117,7 @@ if (!emailResult.success) {
       });
     }
 
-    if (role === "doctor") {
+    if (role === "DOCTOR") {
       const regNumber = professionalRegistrationNumber
         ? String(professionalRegistrationNumber).trim()
         : "";
@@ -131,21 +136,6 @@ if (!emailResult.success) {
         });
       }
 
-      if (!hospitalId) {
-        return res.status(400).json({
-          success: false,
-          message: "Please select your hospital.",
-        });
-      }
-
-      const hospital = await Hospital.findByPk(hospitalId);
-      if (!hospital) {
-        return res.status(404).json({
-          success: false,
-          message: "Hospital not found.",
-        });
-      }
-
       const existingRegNumber = await User.findOne({
         where: { professionalRegistrationNumber: regNumber },
       });
@@ -161,35 +151,61 @@ if (!emailResult.success) {
         email,
         phone,
         password: hashedPassword,
-        role: "doctor",
+        role: "DOCTOR",
         specialty: specialty ? String(specialty).trim() : null,
         professionalRegistrationNumber: regNumber,
+        hospitalName: hospitalName ? String(hospitalName).trim() : null,
         accountStatus: "PENDING_APPROVAL",
         consultationFee: consultationFee ? parseFloat(consultationFee) : 5000,
       });
 
-      await HospitalMember.create({
-        hospitalId: hospital.id,
-        userId: user.id,
-        role: "doctor",
-        status: "active",
-        joinedAt: new Date(),
-      });
+      let affiliationCreated = false;
+      let hospital = null;
 
-     const emailResult = await sendAccountConfirmationEmail(user, {
-  specialty: user.specialty,
-});
+      if (hospitalName && String(hospitalName).trim()) {
+        hospital = await Hospital.findOne({
+          where: { name: { [Op.like]: String(hospitalName).trim() } },
+        });
 
-if (!emailResult.success) {
-  console.error(
-    "Doctor account created, but confirmation email failed:",
-    emailResult.error
-  );
-}
+        if (hospital) {
+          await HospitalMember.create({
+            hospitalId: hospital.id,
+            userId: user.id,
+            role: "doctor",
+            status: "affiliation_pending",
+            invitedAt: new Date(),
+          });
+          affiliationCreated = true;
+
+          const headAdmins = await User.findAll({
+            include: [{
+              model: HospitalMember,
+              as: "memberships",
+              where: { hospitalId: hospital.id, role: "admin" },
+            }],
+          });
+
+          for (const admin of headAdmins) {
+            await notifyDoctorAffiliationRequest(admin.id, {
+              doctorId: user.id,
+              doctorName: user.name,
+              doctorEmail: user.email,
+              specialty: user.specialty,
+              professionalRegistrationNumber: user.professionalRegistrationNumber,
+              hospitalId: hospital.id,
+              hospitalName: hospital.name,
+            });
+          }
+        }
+      }
 
       return res.status(201).json({
         success: true,
-        message: "Doctor registered successfully.",
+        message: affiliationCreated
+          ? "Doctor registered. Affiliation request sent to the Head Administrator for approval."
+          : hospitalName
+            ? "Doctor registered. The specified hospital was not found in the system. Please contact the Head Administrator to register your hospital first."
+            : "Doctor registered. Please specify a hospital name to begin the affiliation process.",
         user: {
           id: user.id,
           name: user.name,
@@ -198,10 +214,13 @@ if (!emailResult.success) {
           role: user.role,
           specialty: user.specialty,
         },
+        hospital: hospital
+          ? { id: hospital.id, name: hospital.name }
+          : null,
       });
     }
 
-    if (role === "hospital_admin") {
+    if (role === "HEAD_ADMINISTRATOR") {
       const officialRegNumber = officialRegistrationNumber
         ? String(officialRegistrationNumber).trim()
         : "";
@@ -242,7 +261,8 @@ if (!emailResult.success) {
         email,
         phone,
         password: hashedPassword,
-        role: "hospital_admin",
+        role: "HEAD_ADMINISTRATOR",
+        accountStatus: "PENDING_APPROVAL",
       });
 
       let hospital = await Hospital.findOne({
@@ -259,7 +279,7 @@ if (!emailResult.success) {
           description: description || null,
           officialRegistrationNumber: officialRegNumber,
           createdBy: user.id,
-          status: "approved",
+          status: "pending",
         });
       } else if (!hospital.officialRegistrationNumber) {
         hospital.officialRegistrationNumber = officialRegNumber;
@@ -280,20 +300,20 @@ if (!emailResult.success) {
         });
       }
 
-     const emailResult = await sendAccountConfirmationEmail(user, {
-  hospitalName: hospital.name,
-});
+          const emailResult = await sendAccountConfirmationEmail(user, {
+        hospitalName: hospital.name,
+      });
 
-if (!emailResult.success) {
-  console.error(
-    "Hospital administrator account created, but confirmation email failed:",
-    emailResult.error
-  );
-}
+      if (!emailResult.success) {
+        console.error(
+          "Hospital administrator account created, but confirmation email failed:",
+          emailResult.error
+        );
+      }
 
       return res.status(201).json({
         success: true,
-        message: "Hospital administrator registered successfully.",
+        message: "Hospital administrator registration submitted for System Administrator approval.",
         user: {
           id: user.id,
           name: user.name,
@@ -386,7 +406,7 @@ export const getDoctorProfile = async (req, res) => {
 
     const user = await User.findByPk(userId);
 
-    if (!user || user.role !== "doctor") {
+    if (!user || user.role !== "DOCTOR") {
       return res.status(403).json({
         success: false,
         message: "Only doctors can access this resource.",
@@ -436,7 +456,7 @@ export const updateDoctorProfile = async (req, res) => {
 
     const user = await User.findByPk(userId);
 
-    if (!user || user.role !== "doctor") {
+    if (!user || user.role !== "DOCTOR") {
       return res.status(403).json({
         success: false,
         message: "Only doctors can update this profile.",

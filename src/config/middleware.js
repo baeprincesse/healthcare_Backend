@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import User from "../user/user.model.js";
+import PatientProfile from "../user/PatientProfileModel.js";
 
 export function requireAuth(req, res, next) {
   const header = req.headers.authorization;
@@ -46,9 +47,21 @@ export function requireRole(...roles) {
   };
 }
 
+export async function requirePatientCapability(req, res, next) {
+  try {
+    if (req.user?.role === "PATIENT") return next();
+    const profile = await PatientProfile.findOne({ where: { userId: req.user?.id } });
+    if (!profile) return res.status(403).json({ message: "A patient profile is required for this action." });
+    return next();
+  } catch (error) {
+    console.error("Patient capability check error:", error.message);
+    return res.status(500).json({ message: "Unable to verify patient access." });
+  }
+}
+
 export const requireApprovedDoctor = async (req, res, next) => {
   try {
-    if (!req.user || req.user.role !== "doctor") {
+    if (!req.user || req.user.role !== "DOCTOR") {
       return res.status(403).json({
         message: "Only doctors can access this resource.",
       });

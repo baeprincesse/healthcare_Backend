@@ -52,8 +52,18 @@ const Appointment = Sequelize.define(
     },
 
     status: {
-      type: DataTypes.ENUM("PENDING", "IN_PROCESS", "TERMINATED"),
-      defaultValue: "PENDING",
+      type: DataTypes.ENUM(
+        "DRAFT",
+        "PENDING",
+        "DISAPPROVED",
+        "CONFIRMED",
+        "RESCHEDULED",
+        "REASSIGN",
+        "IN_PROCESS",
+        "TERMINATED",
+        "NO_SHOW"
+      ),
+      defaultValue: "DRAFT",
       allowNull: false,
     },
 

@@ -31,16 +31,30 @@ const User = sequelize.define(
       allowNull: false,
     },
 
+    resetPasswordToken: {
+      type: DataTypes.STRING(64),
+      allowNull: true,
+    },
+
+    resetPasswordExpires: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+
     role: {
-  type: DataTypes.ENUM(
-    "patient",
-    "doctor",
-    "hospital_admin",
-    "secretary",
-    "system_admin"
-  ),
-  allowNull: false,
-  defaultValue: "patient",
+      type: DataTypes.ENUM(
+        "PATIENT",
+        "DOCTOR",
+        "HEAD_ADMINISTRATOR",
+        "SUPER_ADMINISTRATOR"
+      ),
+      allowNull: false,
+      defaultValue: "PATIENT",
+    },
+
+    hospitalName: {
+      type: DataTypes.STRING,
+      allowNull: true,
     },
 
     specialty: {

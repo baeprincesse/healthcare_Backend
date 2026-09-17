@@ -1,9 +1,8 @@
 import Hospital from "../user/HospitalModel.js";
 
 
-// ==========================================
 // GET ALL PENDING HOSPITALS
-// ==========================================
+
 
 export const getPendingHospitals = async (req, res) => {
   try {
@@ -33,9 +32,9 @@ export const getPendingHospitals = async (req, res) => {
 };
 
 
-// ==========================================
+
 // APPROVE HOSPITAL
-// ==========================================
+
 
 export const approveHospital = async (req, res) => {
   try {
@@ -78,9 +77,8 @@ export const approveHospital = async (req, res) => {
 };
 
 
-// ==========================================
 // REJECT HOSPITAL
-// ==========================================
+
 
 export const rejectHospital = async (req, res) => {
   try {
